@@ -1,0 +1,149 @@
+# meta developer: @Kilka_Young
+# requires: gradio_client
+
+import asyncio
+import os
+import tempfile
+
+from gradio_client import Client, handle_file
+from .. import loader, utils
+
+DEFAULT_SPACES = (
+    "tencent/Hunyuan3D-2,tencent/Hunyuan3D-2mini-Turbo,stabilityai/TripoSR"
+)
+
+
+@loader.tds
+class Image3DMod(loader.Module):
+    """Делает 3D-модель (.glb) из картинки через бесплатные HF Spaces"""
+
+    strings = {"name": "Image3D"}
+
+    def __init__(self):
+        self.config = loader.ModuleConfig(
+            loader.ConfigValue(
+                "spaces",
+                DEFAULT_SPACES,
+                "Spaces через запятую (пробуются по порядку)",
+                validator=loader.validators.String(),
+            ),
+            loader.ConfigValue(
+                "hf_token",
+                None,
+                "HF токен (необязательно, но сильно помогает с лимитами GPU)",
+                validator=loader.validators.Hidden(
+                    loader.validators.String()
+                ),
+            ),
+        )
+
+    def _hf_client(self, space):
+        token = self.config["hf_token"] or None
+        if not token:
+            return Client(space)
+        try:
+            return Client(space, token=token)
+        except TypeError:
+            return Client(space, hf_token=token)
+
+    @staticmethod
+    def _pick_glb(result):
+        items = result if isinstance(result, (list, tuple)) else [result]
+        found = []
+        for r in items:
+            if isinstance(r, dict):
+                r = r.get("value") or r.get("path") or ""
+            if isinstance(r, str) and r.endswith((".glb", ".obj")):
+                found.append(r)
+        if not found:
+            raise RuntimeError(f"в ответе нет модели: {str(result)[:150]}")
+        textured = [f for f in found if "textured" in os.path.basename(f)]
+        # в generation_all первым идёт белый mesh, вторым — цветной
+        return textured[0] if textured else found[-1]
+
+    def _run_space(self, space, path):
+        self._colored = True
+        client = self._hf_client(space)
+        if "TripoSR" in space:
+            pre = client.predict(
+                handle_file(path), True, 0.85, api_name="/preprocess"
+            )
+            res = client.predict(pre, 256, api_name="/generate")
+        else:  # Hunyuan3D-2 / 2mini
+            kw = dict(
+                image=handle_file(path),
+                steps=30,
+                guidance_scale=5.0,
+                seed=1234,
+                octree_resolution=256,
+                check_box_rembg=True,
+                num_chunks=200000,
+                randomize_seed=True,
+            )
+            try:  # форма + цвет
+                res = client.predict(api_name="/generation_all", **kw)
+                self._colored = True
+            except Exception:  # только форма
+                res = client.predict(api_name="/shape_generation", **kw)
+                self._colored = False
+        return self._pick_glb(res)
+
+    def _generate(self, path):
+        errors = []
+        for space in [s.strip() for s in self.config["spaces"].split(",") if s.strip()]:
+            try:
+                return self._run_space(space, path), space
+            except Exception as e:
+                errors.append(f"{space}: {str(e)[:120]}")
+        raise RuntimeError("\n".join(errors))
+
+    @loader.command(ru_doc="<реплай на фото> — сделать 3D-модель")
+    async def to3d(self, message):
+        """<reply to photo> — make a 3D model"""
+        reply = await message.get_reply_message()
+        if not reply or not reply.media:
+            await utils.answer(message, "❌ Ответь командой на картинку")
+            return
+
+        await utils.answer(message, "⏳ Генерирую цветную 3D-модель, это 2–5 минут...")
+
+        img = os.path.join(tempfile.mkdtemp(), "input.png")
+        await reply.download_media(file=img)
+
+        try:
+            loop = asyncio.get_event_loop()
+            model, space = await loop.run_in_executor(None, self._generate, img)
+        except Exception as e:
+            await utils.answer(
+                message,
+                "❌ Все Spaces не сработали:\n<code>"
+                + utils.escape_html(str(e))[:900]
+                + "</code>",
+            )
+            return
+
+        await self._client.send_file(
+            message.peer_id,
+            model,
+            caption=f"✅ 3D-модель готова ({'с цветом' if self._colored else 'без цвета'})\nSpace: {space}",
+            reply_to=reply.id,
+            force_document=True,
+        )
+        await message.delete()
+
+    @loader.command(ru_doc="<space> — показать API Space (для отладки)")
+    async def to3dapi(self, message):
+        """<space> — show Space API (debug)"""
+        space = utils.get_args_raw(message) or "tencent/Hunyuan3D-2mini-Turbo"
+        await utils.answer(message, f"⏳ Читаю API {space}...")
+        try:
+            loop = asyncio.get_event_loop()
+            info = await loop.run_in_executor(
+                None,
+                lambda: self._hf_client(space).view_api(return_format="str"),
+            )
+        except Exception as e:
+            info = f"Ошибка: {e}"
+        await utils.answer(
+            message, "<code>" + utils.escape_html(info)[:3800] + "</code>"
+        )
