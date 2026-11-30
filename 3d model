@@ -1,9 +1,11 @@
-# meta developer: @Kilka_Young
-# requires: gradio_client
+# meta developer: you
+# requires: gradio_client trimesh numpy pillow
 
 import asyncio
 import os
+import shutil
 import tempfile
+import zipfile
 
 from gradio_client import Client, handle_file
 from .. import loader, utils
@@ -11,11 +13,13 @@ from .. import loader, utils
 DEFAULT_SPACES = (
     "tencent/Hunyuan3D-2,tencent/Hunyuan3D-2mini-Turbo,stabilityai/TripoSR"
 )
+FORMATS = ("glb", "obj", "stl", "ply")
+NO_COLOR_FORMATS = ("stl",)
 
 
 @loader.tds
 class Image3DMod(loader.Module):
-    """Делает 3D-модель (.glb) из картинки через бесплатные HF Spaces"""
+    """Цветная 3D-модель из картинки: glb / obj / stl / ply через бесплатные HF Spaces"""
 
     strings = {"name": "Image3D"}
 
@@ -30,12 +34,38 @@ class Image3DMod(loader.Module):
             loader.ConfigValue(
                 "hf_token",
                 None,
-                "HF токен (необязательно, но сильно помогает с лимитами GPU)",
+                "HF токен (необязательно, но помогает с лимитами GPU)",
                 validator=loader.validators.Hidden(
                     loader.validators.String()
                 ),
             ),
+            loader.ConfigValue(
+                "default_formats",
+                "glb",
+                "Форматы по умолчанию через пробел: glb obj stl ply",
+                validator=loader.validators.String(),
+            ),
+            loader.ConfigValue(
+                "require_color",
+                True,
+                "Требовать цветную модель (если Space не умеет цвет — пробовать следующий)",
+                validator=loader.validators.Boolean(),
+            ),
+            loader.ConfigValue(
+                "steps",
+                30,
+                "Шаги генерации формы (больше = качественнее, но дольше)",
+                validator=loader.validators.Integer(minimum=5, maximum=50),
+            ),
+            loader.ConfigValue(
+                "octree_resolution",
+                256,
+                "Детализация mesh (128–384)",
+                validator=loader.validators.Integer(minimum=128, maximum=384),
+            ),
         )
+
+    # ---------- работа с Spaces ----------
 
     def _hf_client(self, space):
         token = self.config["hf_token"] or None
@@ -47,13 +77,13 @@ class Image3DMod(loader.Module):
             return Client(space, hf_token=token)
 
     @staticmethod
-    def _pick_glb(result):
+    def _pick_model(result):
         items = result if isinstance(result, (list, tuple)) else [result]
         found = []
         for r in items:
             if isinstance(r, dict):
                 r = r.get("value") or r.get("path") or ""
-            if isinstance(r, str) and r.endswith((".glb", ".obj")):
+            if isinstance(r, str) and r.endswith((".glb", ".obj", ".ply")):
                 found.append(r)
         if not found:
             raise RuntimeError(f"в ответе нет модели: {str(result)[:150]}")
@@ -62,57 +92,137 @@ class Image3DMod(loader.Module):
         return textured[0] if textured else found[-1]
 
     def _run_space(self, space, path):
-        self._colored = True
+        """Возвращает (файл_модели, цветная_ли)."""
         client = self._hf_client(space)
         if "TripoSR" in space:
             pre = client.predict(
                 handle_file(path), True, 0.85, api_name="/preprocess"
             )
-            res = client.predict(pre, 256, api_name="/generate")
-        else:  # Hunyuan3D-2 / 2mini
-            kw = dict(
-                image=handle_file(path),
-                steps=30,
-                guidance_scale=5.0,
-                seed=1234,
-                octree_resolution=256,
-                check_box_rembg=True,
-                num_chunks=200000,
-                randomize_seed=True,
+            res = client.predict(
+                pre, min(self.config["octree_resolution"], 320), api_name="/generate"
             )
-            try:  # форма + цвет
-                res = client.predict(api_name="/generation_all", **kw)
-                self._colored = True
-            except Exception:  # только форма
-                res = client.predict(api_name="/shape_generation", **kw)
-                self._colored = False
-        return self._pick_glb(res)
+            return self._pick_model(res), True  # TripoSR даёт цвет вершин
+
+        kw = dict(
+            image=handle_file(path),
+            steps=self.config["steps"],
+            guidance_scale=5.0,
+            seed=1234,
+            octree_resolution=self.config["octree_resolution"],
+            check_box_rembg=True,
+            num_chunks=200000,
+            randomize_seed=True,
+        )
+        try:  # форма + цвет
+            res = client.predict(api_name="/generation_all", **kw)
+            return self._pick_model(res), True
+        except Exception as e:
+            if self.config["require_color"]:
+                raise RuntimeError(f"нет цвета ({str(e)[:80]})")
+            res = client.predict(api_name="/shape_generation", **kw)
+            return self._pick_model(res), False
 
     def _generate(self, path):
         errors = []
-        for space in [s.strip() for s in self.config["spaces"].split(",") if s.strip()]:
+        spaces = [s.strip() for s in self.config["spaces"].split(",") if s.strip()]
+        for space in spaces:
             try:
-                return self._run_space(space, path), space
+                model, colored = self._run_space(space, path)
+                return model, colored, space
             except Exception as e:
                 errors.append(f"{space}: {str(e)[:120]}")
         raise RuntimeError("\n".join(errors))
 
-    @loader.command(ru_doc="<реплай на фото> — сделать 3D-модель")
+    # ---------- конвертация ----------
+
+    @staticmethod
+    def _load_mesh(src):
+        import trimesh
+
+        loaded = trimesh.load(src)
+        if isinstance(loaded, trimesh.Scene):
+            parts = list(loaded.dump())
+            return parts[0] if len(parts) == 1 else trimesh.util.concatenate(parts)
+        return loaded
+
+    def _convert(self, src, fmt, outdir):
+        """Возвращает путь к готовому файлу (для obj — zip с mtl и текстурой)."""
+        if src.lower().endswith("." + fmt):
+            dst = os.path.join(outdir, f"model.{fmt}")
+            shutil.copy(src, dst)
+            return dst
+
+        mesh = self._load_mesh(src)
+        base = os.path.join(outdir, f"conv_{fmt}")
+        os.makedirs(base, exist_ok=True)
+        dst = os.path.join(base, f"model.{fmt}")
+
+        if fmt == "ply":
+            try:  # PLY не хранит текстуры — переводим в цвета вершин
+                mesh.visual = mesh.visual.to_color()
+            except Exception:
+                pass
+
+        mesh.export(dst)
+
+        if fmt == "obj":  # obj + mtl + текстура → zip
+            zpath = os.path.join(outdir, "model_obj.zip")
+            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+                for f in os.listdir(base):
+                    z.write(os.path.join(base, f), f)
+            return zpath
+        return dst
+
+    def _parse_formats(self, args):
+        wanted = [a.lower().strip(".,") for a in args.replace(",", " ").split()]
+        if not wanted:
+            wanted = self.config["default_formats"].lower().split()
+        if "all" in wanted:
+            wanted = list(FORMATS)
+        formats = []
+        for f in wanted:
+            if f in FORMATS and f not in formats:
+                formats.append(f)
+        return formats
+
+    # ---------- команды ----------
+
+    @loader.command(ru_doc="<реплай на фото> [glb obj stl ply | all] — цветная 3D-модель")
     async def to3d(self, message):
-        """<reply to photo> — make a 3D model"""
-        reply = await message.get_reply_message()
-        if not reply or not reply.media:
-            await utils.answer(message, "❌ Ответь командой на картинку")
+        """<reply to photo> [glb obj stl ply | all] — colored 3D model"""
+        args = utils.get_args_raw(message)
+        formats = self._parse_formats(args)
+        if not formats:
+            await utils.answer(
+                message,
+                "❌ Неизвестный формат. Доступно: <code>glb obj stl ply all</code>",
+            )
             return
 
-        await utils.answer(message, "⏳ Генерирую цветную 3D-модель, это 2–5 минут...")
+        reply = await message.get_reply_message()
+        if not reply or not reply.media:
+            await utils.answer(
+                message,
+                "❌ Ответь командой на картинку.\n"
+                "Пример: <code>.to3d glb stl</code>",
+            )
+            return
 
-        img = os.path.join(tempfile.mkdtemp(), "input.png")
+        await utils.answer(
+            message,
+            f"⏳ Генерирую цветную 3D-модель ({', '.join(formats)}), "
+            "это 2–5 минут...",
+        )
+
+        workdir = tempfile.mkdtemp()
+        img = os.path.join(workdir, "input.png")
         await reply.download_media(file=img)
 
+        loop = asyncio.get_event_loop()
         try:
-            loop = asyncio.get_event_loop()
-            model, space = await loop.run_in_executor(None, self._generate, img)
+            model, colored, space = await loop.run_in_executor(
+                None, self._generate, img
+            )
         except Exception as e:
             await utils.answer(
                 message,
@@ -122,19 +232,50 @@ class Image3DMod(loader.Module):
             )
             return
 
-        await self._client.send_file(
-            message.peer_id,
-            model,
-            caption=f"✅ 3D-модель готова ({'с цветом' if self._colored else 'без цвета'})\nSpace: {space}",
-            reply_to=reply.id,
-            force_document=True,
-        )
-        await message.delete()
+        sent = 0
+        notes = []
+        for fmt in formats:
+            try:
+                out = await loop.run_in_executor(
+                    None, self._convert, model, fmt, workdir
+                )
+            except Exception as e:
+                notes.append(f"{fmt}: {str(e)[:80]}")
+                continue
+
+            has_color = colored and fmt not in NO_COLOR_FORMATS
+            caption = (
+                f"✅ <b>{fmt.upper()}</b> — "
+                + ("🎨 с цветом" if has_color else "⚪ без цвета")
+                + (" (STL не хранит цвет)" if fmt in NO_COLOR_FORMATS else "")
+                + f"\nSpace: {space}"
+            )
+            await self._client.send_file(
+                message.peer_id,
+                out,
+                caption=caption,
+                reply_to=reply.id,
+                force_document=True,
+                parse_mode="html",
+            )
+            sent += 1
+
+        if notes:
+            await self._client.send_message(
+                message.peer_id,
+                "⚠️ Не удалось сконвертировать:\n<code>"
+                + utils.escape_html("\n".join(notes))
+                + "</code>",
+                parse_mode="html",
+            )
+        if sent:
+            await message.delete()
+        shutil.rmtree(workdir, ignore_errors=True)
 
     @loader.command(ru_doc="<space> — показать API Space (для отладки)")
     async def to3dapi(self, message):
         """<space> — show Space API (debug)"""
-        space = utils.get_args_raw(message) or "tencent/Hunyuan3D-2mini-Turbo"
+        space = utils.get_args_raw(message) or "tencent/Hunyuan3D-2"
         await utils.answer(message, f"⏳ Читаю API {space}...")
         try:
             loop = asyncio.get_event_loop()
