@@ -11,6 +11,7 @@ from gradio_client import Client, handle_file
 from .. import loader, utils
 
 DEFAULT_SPACES = (
+    "tencent/Hunyuan3D-2.1,imadraw/hunyuan3d-2.1-demo,"
     "tencent/Hunyuan3D-2,tencent/Hunyuan3D-2mini-Turbo,stabilityai/TripoSR"
 )
 FORMATS = ("glb", "obj", "stl", "ply")
@@ -103,24 +104,78 @@ class Image3DMod(loader.Module):
             )
             return self._pick_model(res), True  # TripoSR даёт цвет вершин
 
-        kw = dict(
-            image=handle_file(path),
-            steps=self.config["steps"],
-            guidance_scale=5.0,
-            seed=1234,
-            octree_resolution=self.config["octree_resolution"],
-            check_box_rembg=True,
-            num_chunks=200000,
-            randomize_seed=True,
-        )
-        try:  # форма + цвет
-            res = client.predict(api_name="/generation_all", **kw)
-            return self._pick_model(res), True
-        except Exception as e:
-            if self.config["require_color"]:
-                raise RuntimeError(f"нет цвета ({str(e)[:80]})")
-            res = client.predict(api_name="/shape_generation", **kw)
-            return self._pick_model(res), False
+        return self._adaptive_call(client, path)
+
+    @staticmethod
+    def _is_image_param(p):
+        name = (p.get("parameter_name") or p.get("label") or "").lower()
+        if name.startswith("mv") or "caption" in name or "prompt" in name:
+            return False
+        return "image" in name or "img" in name or name == "input"
+
+    def _build_kwargs(self, params, values, path):
+        kwargs = {}
+        for p in params:
+            pn = p.get("parameter_name") or p.get("label")
+            low = pn.lower()
+            if self._is_image_param(p):
+                kwargs[pn] = handle_file(path)
+            elif pn in values:
+                kwargs[pn] = values[pn]
+            elif p.get("parameter_has_default"):
+                continue  # оставляем значение по умолчанию
+            elif "rembg" in low or "remove" in low or "background" in low:
+                kwargs[pn] = True
+            elif "textur" in low or "paint" in low:
+                kwargs[pn] = True
+            else:
+                kwargs[pn] = None
+        return kwargs
+
+    def _adaptive_call(self, client, path):
+        """Читает API Space и вызывает подходящий endpoint с цветом."""
+        info = client.view_api(return_format="dict", print_info=False)
+        eps = info.get("named_endpoints", {}) if isinstance(info, dict) else {}
+        values = {
+            "steps": self.config["steps"],
+            "num_inference_steps": self.config["steps"],
+            "guidance_scale": 5.0,
+            "seed": 1234,
+            "octree_resolution": self.config["octree_resolution"],
+            "check_box_rembg": True,
+            "num_chunks": 200000,
+            "randomize_seed": True,
+        }
+        cands = []
+        for name, ep in eps.items():
+            low = name.lower()
+            if any(x in low for x in ("export", "preprocess", "example", "caption")):
+                continue
+            params = ep.get("parameters", [])
+            if not any(self._is_image_param(p) for p in params):
+                continue
+            if "all" in low or "textur" in low or "paint" in low:
+                score = 0  # форма + цвет
+            elif "shape" in low:
+                score = 2  # только форма
+            else:
+                score = 1
+            cands.append((score, name, params))
+        cands.sort(key=lambda c: c[0])
+
+        last = None
+        for score, name, params in cands:
+            if score == 2 and self.config["require_color"]:
+                last = last or RuntimeError("есть только форма, без цвета")
+                continue
+            try:
+                res = client.predict(
+                    api_name=name, **self._build_kwargs(params, values, path)
+                )
+                return self._pick_model(res), score != 2
+            except Exception as e:
+                last = e
+        raise RuntimeError(str(last) if last else "нет подходящего endpoint")
 
     def _generate(self, path):
         errors = []
